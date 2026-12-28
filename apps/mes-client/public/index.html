@@ -1,0 +1,257 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8"><title>Laser OPC UA POC — MES client</title>
+  <style>
+    body { font-family: system-ui; background: #101418; color: #dfe6ee; max-width: 1000px; margin: 2rem auto; padding: 0 1rem; }
+    h1 { font-size: 1.2rem; } h2 { font-size: 1rem; color: #8fa3b8; margin-top: 1.6rem; }
+    .badges span { display: inline-block; padding: 2px 10px; border-radius: 99px; margin-right: 6px; margin-bottom: 4px; font-size: .8rem; background: #1c2630; }
+    .ok { color: #57d97a; } .bad { color: #ff6b6b; } .warn { color: #ffb454; } .muted { color: #8fa3b8; font-size: .8rem; }
+    table { border-collapse: collapse; width: 100%; margin: .5rem 0 1.2rem; }
+    td, th { padding: 4px 8px; border-bottom: 1px solid #1c2630; text-align: left; font-size: .82rem; vertical-align: top; }
+    th { color: #8fa3b8; font-weight: 600; }
+    input, select, button { padding: 5px 9px; border-radius: 6px; border: 1px solid #33404e; background: #182029; color: inherit; font-size: .85rem; }
+    button { cursor: pointer; } button:hover { border-color: #57d97a; }
+    .row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: .4rem 0; }
+    code, .mono { font-family: ui-monospace, monospace; font-size: .82rem; word-break: break-all; }
+    .pill { padding: 1px 7px; border-radius: 99px; font-size: .72rem; background: #1c2630; }
+    #events { padding-left: 1.1rem; max-height: 260px; overflow-y: auto; }
+    #events li { font-size: .78rem; color: #8fa3b8; margin-bottom: 2px; }
+  </style>
+</head>
+<body>
+  <h1>Laser OPC UA POC — MES client (OPC UA client)</h1>
+  <div class="badges">
+    <span id="bconn">OPC UA: ?</span>
+    <span id="bstate">handshake: ?</span>
+    <span id="bsim">sim: ?</span>
+    <span id="bvision">vision: ?</span>
+    <span id="btimeout" class="muted"></span>
+  </div>
+
+  <h2>Send shot (MES → laser) — simulates a casting shot</h2>
+  <div class="row">
+    <label>part <input id="part" value="20010100" size="12"></label>
+    <label>machine <input id="machine" value="01" size="3"></label>
+    <label>die <input id="die" value="02" size="3"></label>
+    <label>cavity <input id="cavity" value="03" size="3"></label>
+    <button onclick="sendShot()">Send shot</button>
+    <span id="shotresult" class="muted"></span>
+  </div>
+  <div id="preview" class="muted"></div>
+
+  <h2>Simulator scenarios (integrator side)</h2>
+  <div class="row">
+    <button onclick="scenario('vision', {result:'ok'})">vision OK</button>
+    <button onclick="scenario('vision', {result:'ng'})">vision NG</button>
+    <button onclick="scenario('timing', {visionDelayMs:3000})">slow vision 3s</button>
+    <button onclick="scenario('timing', {visionDelayMs:400, markingMs:800})">normal timing</button>
+    <button onclick="scenario('swallow-next', {})">swallow next payload</button>
+    <button onclick="scenario('drop-link', {seconds:3})">drop link 3s (offline fallback)</button>
+    <button onclick="scenario('reset', {})">reset sim</button>
+    <button onclick="reconcile()">reconcile now</button>
+  </div>
+  <div id="scenarioresult" class="muted"></div>
+
+  <h2>Active cycle</h2>
+  <table id="active"></table>
+
+  <h2>Records (MES)</h2>
+  <div id="records"></div>
+
+  <h2>Outbox (last 8)</h2>
+  <div id="outbox"></div>
+
+  <h2>Integrator backup log (sim SQL, last 15)</h2>
+  <div id="backup"></div>
+
+  <h2>Events</h2>
+  <ul id="events"></ul>
+
+<script>
+let state = null;
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const hhmmss = (ms) => (ms ? new Date(ms).toLocaleTimeString() : "");
+const pill = (cls, text) => `<span class="pill ${cls}">${esc(text)}</span>`;
+
+async function post(path, body = {}) {
+  const r = await fetch(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  const j = await r.json().catch(() => ({}));
+  return { status: r.status, body: j };
+}
+
+async function poll() {
+  try {
+    const r = await fetch("/api/state");
+    state = await r.json();
+    render();
+  } catch (e) {
+    $("bconn").textContent = "controller unreachable";
+    $("bconn").className = "bad";
+  }
+  setTimeout(poll, 1000);
+}
+
+function render() {
+  const c = state.connection || {};
+  $("bconn").textContent = `OPC UA: ${c.connected ? "connected" : "offline"}` + (c.namespaceIndex ? ` (ns=${c.namespaceIndex})` : "");
+  $("bconn").className = c.connected ? "ok" : "bad";
+  $("bconn").title = c.lastError || c.endpoint || "";
+
+  $("bstate").textContent = `handshake: ${state.handshake?.state ?? "?"}`;
+  $("bstate").className = state.handshake?.state === "IDLE" ? "" : (state.handshake?.state === "SENT" ? "warn" : "ok");
+
+  const sim = state.sim;
+  if (sim) {
+    $("bsim").textContent = `sim: ${sim.online ? "online" : "OFFLINE"}`;
+    $("bsim").className = sim.online ? "ok" : "bad";
+    $("bvision").textContent = `next vision: ${sim.scenario.vision}`;
+  } else {
+    $("bsim").textContent = "sim: unreachable";
+    $("bsim").className = "bad";
+    $("bvision").textContent = "vision: ?";
+  }
+  $("btimeout").textContent = `feedback timeout ${state.config?.feedbackTimeoutMs} ms · max resends ${state.config?.maxResends}`;
+
+  renderActive();
+  renderRecords();
+  renderOutbox();
+  renderBackup();
+  renderEvents();
+}
+
+function renderActive() {
+  const c = state.activeCycle;
+  const t = $("active");
+  if (!c) {
+    t.innerHTML = `<tr><td class="muted">no active cycle</td></tr>`;
+    return;
+  }
+  const rows = [
+    ["cycle", c.cycle_id],
+    ["status", c.status],
+    ["payload", `<span class="mono">${esc(c.payload)}</span>`],
+    ["fields", `part=${esc(c.part_no)} machine=${esc(c.machine_code)} die=${esc(c.die_number)} cavity=${esc(c.cavity)}`],
+    ["attempts", c.attempts],
+    ["created / sent", `${hhmmss(c.created_at)} / ${hhmmss(c.sent_at)}`],
+    ["receipt ack", hhmmss(c.receipt_ack_at) || "—"],
+    ["marking complete", hhmmss(c.marking_complete_at) || "—"],
+    ["vision", c.vision_ok === null ? "pending" : (c.vision_ok ? "OK" : "NG")],
+    ["saved ack", hhmmss(c.saved_ack_at) || "—"],
+    ["last error", c.last_error || "—"],
+  ];
+  t.innerHTML = rows.map(([k, v]) => `<tr><th>${esc(k)}</th><td>${v}</td></tr>`).join("");
+}
+
+function renderRecords() {
+  const recs = state.records || [];
+  const el = $("records");
+  if (!recs.length) { el.innerHTML = `<div class="muted">no records yet</div>`; return; }
+  const rows = recs.map((r) => {
+    const vision = r.vision_ok === null ? pill("warn", "pending") : (r.vision_ok ? pill("ok", "OK") : pill("bad", "NG"));
+    const src = r.ts_source === "LASER" ? pill("warn", "LASER ts") : pill("", "MES ts");
+    const recon = r.reconciled ? " " + pill("warn", "reconciled") : "";
+    return `<tr>
+      <td>${r.id}</td>
+      <td>${hhmmss(r.saved_at)}</td>
+      <td class="mono">${esc(r.payload)}</td>
+      <td>${vision}${recon}</td>
+      <td>${src}</td>
+      <td class="muted">${esc(r.cycle_id || "—")}</td>
+      <td class="muted">seq=${r.backup_seq ?? "—"}</td>
+    </tr>`;
+  }).join("");
+  el.innerHTML = `<table><tr><th>#</th><th>saved</th><th>payload</th><th>vision</th><th>timestamp source</th><th>cycle</th><th>sim backup</th></tr>${rows}</table>`;
+}
+
+function renderOutbox() {
+  const rows = (state.outbox || []).map((o) => `<tr>
+      <td>${hhmmss(o.created_at)}</td>
+      <td class="mono">${esc(o.payload)}</td>
+      <td>${esc(o.status)}</td>
+      <td>${o.attempts}</td>
+      <td class="muted">${esc(o.cycle_id)}</td>
+    </tr>`).join("");
+  $("outbox").innerHTML = `<table><tr><th>created</th><th>payload</th><th>status</th><th>attempts</th><th>cycle</th></tr>${rows}</table>`;
+}
+
+function renderBackup() {
+  const entries = (state.simBackup?.entries || []).slice(-15).reverse();
+  if (!entries.length) { $("backup").innerHTML = `<div class="muted">backup log empty</div>`; return; }
+  const rows = entries.map((e) => {
+    const vision = e.visionOk === null ? pill("warn", "pending") : (e.visionOk ? pill("ok", "OK") : pill("bad", "NG"));
+    const src = e.tsSource === "LASER" ? pill("warn", "LASER") : pill("", "MES");
+    return `<tr>
+      <td>${e.seq}</td>
+      <td>${hhmmss(e.markingAt)}</td>
+      <td class="mono">${esc(e.payload)}</td>
+      <td>${src}</td>
+      <td>${esc(e.source)}</td>
+      <td>${vision}</td>
+    </tr>`;
+  }).join("");
+  $("backup").innerHTML = `<table><tr><th>seq</th><th>marking</th><th>payload</th><th>ts source</th><th>mode</th><th>vision</th></tr>${rows}</table>`;
+}
+
+function renderEvents() {
+  const evs = state.events || [];
+  $("events").innerHTML = evs.map((e) => `<li>${hhmmss(e.ts)} <b>${esc(e.type)}</b>${e.cycle_id ? " · " + esc(e.cycle_id) : ""}${e.detail ? " · " + esc(e.detail) : ""}</li>`).join("");
+}
+
+async function sendShot() {
+  const body = {
+    partNumber: $("part").value.trim(),
+    machineCode: $("machine").value.trim(),
+    dieNumber: $("die").value.trim(),
+    cavity: $("cavity").value.trim(),
+  };
+  const r = await post("/api/shots", body);
+  $("shotresult").textContent = r.status < 300
+    ? `created ${r.body.cycleId} → ${r.body.payload}`
+    : `${r.status} ${r.body.error || JSON.stringify(r.body)}`;
+  $("shotresult").className = r.status < 300 ? "ok" : "bad";
+}
+
+async function scenario(action, body) {
+  if (action === "reset") $("shotresult").textContent = "";
+  const r = await post(`/api/sim/scenario/${action}`, body);
+  $("scenarioresult").textContent = r.status < 300
+    ? `sim: ${action} ok`
+    : `sim: ${action} failed (${r.status}) ${JSON.stringify(r.body)}`;
+  $("scenarioresult").className = r.status < 300 ? "muted" : "bad";
+}
+
+async function reconcile() {
+  const r = await post("/api/reconcile", {});
+  $("scenarioresult").textContent = `reconcile: ${JSON.stringify(r.body)}`;
+}
+
+async function preview() {
+  const q = new URLSearchParams({
+    partNumber: $("part").value.trim(),
+    machineCode: $("machine").value.trim(),
+    dieNumber: $("die").value.trim(),
+    cavity: $("cavity").value.trim(),
+  });
+  try {
+    const r = await fetch(`/api/payload/preview?${q}`);
+    const j = await r.json();
+    if (j.ok) {
+      $("preview").innerHTML = `payload preview: <span class="mono">${esc(j.payload)}</span> — ${j.length} digits (expected ${j.range.min}–${j.range.max})`;
+      $("preview").className = "muted";
+    } else {
+      $("preview").textContent = `invalid payload: ${j.error}`;
+      $("preview").className = "bad";
+    }
+  } catch { /* ignore */ }
+}
+
+for (const id of ["part", "machine", "die", "cavity"]) {
+  $(id).addEventListener("input", preview);
+}
+preview();
+poll();
+</script>
+</body>
+</html>
